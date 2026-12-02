@@ -1,23 +1,34 @@
 // Nonogram solver for make.fun nonogram-solver-01.
-// Strategy (measured on the practice set and two fresh draws):
-//   - exact line solving (forward/backward DP) to a fixed point with dirty tracking;
-//   - small puzzles (<=32 a side): depth-first search, branch on the first unknown cell
-//     of the shortest line, FILLED first (solves the practice smalls in ~100 nodes);
-//   - medium puzzles (33..55 a side): full single-cell probing at the root (budgeted by
-//     line solves), then DFS on the probed grid (probe leaves ~25 unknowns on friendly
-//     mediums; on resistant ones the DFS budget just expires);
-//   - unsolved mediums: a bounded min-conflicts search over row placements as a
-//     lottery ticket (rows always satisfy their clue; energy = sum over columns of the
-//     min Hamming distance to the column clue);
-//   - large puzzles (>=56 a side): probing is useless there (measured: it determines
-//     <1% of cells on every draw), so only a small bounded DFS attempt, then the
-//     line-solved partial grid is written.
-// Every puzzle always gets a valid-format answer. All budgets are counted in work
-// (line solves / search nodes / local-search steps), never in wall-clock time, so two
-// runs are byte-identical. No clock reads, no randomness (fixed-seed PRNG only),
-// no network, no reads outside the input dir. Node built-ins only.
+//
+// Single file, dependency-free, plain JavaScript syntax so it runs under
+// Node 22 type-stripping as `node main.ts`.
+//
+// Pipeline (measured on the practice set and two fresh draws):
+//   1. exact line solving (forward/backward DP) to a fixed point, with
+//      dirty row/column tracking so only changed lines are re-solved;
+//   2. small puzzles (<=32 a side): depth-first search, branching on the
+//      first unknown cell of the shortest line, FILLED first;
+//   3. medium puzzles (33..55 a side): full single-cell probing at the
+//      root (budgeted by line solves), then DFS on the probed grid;
+//   4. unsolved mediums: a bounded min-conflicts search over row
+//      placements as a lottery ticket (rows always satisfy their clue;
+//      energy = sum over columns of the min Hamming distance to the
+//      column clue);
+//   5. large puzzles (>=56 a side): only a small bounded DFS attempt —
+//      probing was measured to determine well under 1% of cells there.
+//
+// Every puzzle always gets a valid-format answer (unsolved ones write the
+// line-solved partial grid with unknown cells as `.`). All budgets are
+// counted in work (line solves / search nodes / local-search steps), never
+// in wall-clock time, so two runs are byte-identical. No clock reads, no
+// randomness (fixed-seed PRNG only), no network, no reads outside the
+// input dir. Node built-ins only.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+// ---------------------------------------------------------------------------
+// 0. Cell values, environment, deterministic PRNG.
+// ---------------------------------------------------------------------------
 
 const UNKNOWN = 0;
 const FILLED = 1;
@@ -39,21 +50,25 @@ function makeRng(seed) {
 }
 
 // ---------------------------------------------------------------------------
-// Exact line solver.
-// solveLine(line, clue, out): writes into `out` the cells every placement of the
-// clue consistent with `line` agrees on (FILLED / EMPTY / UNKNOWN), and answers
-// true; answers false when no placement fits (contradiction).
-// Forward DP: fwd[j][i] = blocks 0..j-1 fit in [0, i). Backward DP: bwd[j][i] =
-// blocks j..k-1 fit in [i, L). A cell is empty-able when some split (j blocks
-// before it, the rest after it) fits; it is fillable when some block covers it.
-// Scratch buffers are allocated once for the largest line and reused.
+// 1. Exact line solver.
+//
+// solveLine(line, clue, out): writes into `out` the cells every placement of
+// the clue consistent with `line` agrees on (FILLED / EMPTY / UNKNOWN), and
+// answers true; answers false when no placement fits (contradiction).
+//
+// Forward DP: fwd[j][i] = blocks 0..j-1 fit in [0, i). Backward DP:
+// bwd[j][i] = blocks j..k-1 fit in [i, L). A cell is empty-able when some
+// split (j blocks before it, the rest after it) fits; it is fillable when
+// some block covers it. Scratch buffers are allocated once for the largest
+// line and reused.
+// ---------------------------------------------------------------------------
 function makeLineSolver(maxL, maxK) {
   const W1 = maxL + 1;
   const W2 = maxL + 2;
   const fwd = new Uint8Array((maxK + 1) * W1);
   const bwd = new Uint8Array((maxK + 1) * W2);
-  const emptyBefore = new Int32Array(maxL + 1);
-  const filledBefore = new Int32Array(maxL + 1);
+  const emptyPrefix = new Int32Array(maxL + 1);
+  const filledPrefix = new Int32Array(maxL + 1);
   const canEmpty = new Uint8Array(maxL);
   const fillMark = new Int32Array(maxL + 1);
 
@@ -69,12 +84,12 @@ function makeLineSolver(maxL, maxK) {
     for (let j = 1; j <= k; j++) fwd[j * w1] = 0;
     for (let j = 0; j < k; j++) bwd[j * w2 + L] = 0;
     for (let i = 0; i < L; i++) {
-      emptyBefore[i + 1] = emptyBefore[i] + (line[i] === EMPTY ? 1 : 0);
-      filledBefore[i + 1] = filledBefore[i] + (line[i] === FILLED ? 1 : 0);
+      emptyPrefix[i + 1] = emptyPrefix[i] + (line[i] === EMPTY ? 1 : 0);
+      filledPrefix[i + 1] = filledPrefix[i] + (line[i] === FILLED ? 1 : 0);
     }
-    const noEmpty = (a, b) => emptyBefore[b] - emptyBefore[a] === 0;
-    const noFilled = (a, b) => filledBefore[b] - filledBefore[a] === 0;
-    for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? 1 : 0;
+    const hasNoEmpty = (a, b) => emptyPrefix[b] - emptyPrefix[a] === 0;
+    const hasNoFilled = (a, b) => filledPrefix[b] - filledPrefix[a] === 0;
+    for (let i = 0; i <= L; i++) fwd[i] = hasNoFilled(0, i) ? 1 : 0;
     for (let j = 1; j <= k; j++) {
       const len = clue[j - 1];
       const base = j * w1;
@@ -83,7 +98,7 @@ function makeLineSolver(maxL, maxK) {
         let ok = fwd[base + i - 1] === 1 && line[i - 1] !== FILLED;
         if (!ok) {
           const s = i - len;
-          if (s >= 0 && noEmpty(s, i)) {
+          if (s >= 0 && hasNoEmpty(s, i)) {
             if (j === 1) ok = fwd[s] === 1;
             else ok = s >= 1 && line[s - 1] !== FILLED && fwd[prev + s - 1] === 1;
           }
@@ -92,7 +107,7 @@ function makeLineSolver(maxL, maxK) {
       }
     }
     if (fwd[k * w1 + L] !== 1) return false;
-    for (let i = 0; i <= L; i++) bwd[k * w2 + i] = noFilled(i, L) ? 1 : 0;
+    for (let i = 0; i <= L; i++) bwd[k * w2 + i] = hasNoFilled(i, L) ? 1 : 0;
     for (let j = k - 1; j >= 0; j--) {
       const len = clue[j];
       const base = j * w2;
@@ -101,7 +116,7 @@ function makeLineSolver(maxL, maxK) {
         let ok = line[i] !== FILLED && bwd[base + i + 1] === 1;
         if (!ok) {
           const e = i + len;
-          if (e <= L && noEmpty(i, e)) {
+          if (e <= L && hasNoEmpty(i, e)) {
             if (j === k - 1) ok = bwd[k * w2 + e] === 1;
             else ok = e < L && line[e] !== FILLED && bwd[next + e + 1] === 1;
           }
@@ -109,6 +124,7 @@ function makeLineSolver(maxL, maxK) {
         bwd[base + i] = ok ? 1 : 0;
       }
     }
+    // A cell can stay empty iff some split of the clue fits around it.
     for (let c = 0; c < L; c++) {
       if (line[c] === FILLED) {
         canEmpty[c] = 0;
@@ -123,11 +139,13 @@ function makeLineSolver(maxL, maxK) {
       }
       canEmpty[c] = ce;
     }
+    // Difference array: every feasible placement of every block votes for
+    // the cells it covers, so a cell is fillable iff its running total > 0.
     for (let i = 0; i <= L; i++) fillMark[i] = 0;
     for (let j = 0; j < k; j++) {
       const len = clue[j];
       for (let s = 0; s + len <= L; s++) {
-        if (!noEmpty(s, s + len)) continue;
+        if (!hasNoEmpty(s, s + len)) continue;
         let left;
         if (j === 0) left = fwd[s] === 1;
         else left = s >= 1 && line[s - 1] !== FILLED && fwd[j * w1 + s - 1] === 1;
@@ -154,10 +172,13 @@ function makeLineSolver(maxL, maxK) {
 }
 
 // ---------------------------------------------------------------------------
-// Propagation to a fixed point with dirty row/col tracking.
+// 2. Propagation to a fixed point with dirty row/column tracking.
+//
 // puzzle: {width, height, rows, cols}. grid is changed in place.
-// budget: max line solves; returns {status: 'solved'|'stuck'|'contradiction', work}.
-// 'solved' only when no unknown cell is left and every clue is satisfied.
+// budget: max line solves; returns {status, work} with status
+// 'solved' | 'stuck' | 'contradiction'. 'solved' only when no unknown cell
+// is left and every clue is satisfied.
+// ---------------------------------------------------------------------------
 function makePropagator(solveLine) {
   return function lineSolve(puzzle, grid, budget, dirtyRows, dirtyCols) {
     const W = puzzle.width;
@@ -169,51 +190,77 @@ function makePropagator(solveLine) {
     const colBuf = new Int8Array(H);
     const colOut = new Int8Array(H);
     let work = 0;
+
+    // Solve one row; returns 'changed' | 'unchanged' | 'stuck' | 'contradiction'.
+    // Marks the columns it touched dirty so the column pass re-checks them.
+    function solveRow(y) {
+      let unknown = 0;
+      for (let x = 0; x < W; x++) {
+        rowBuf[x] = grid[y * W + x];
+        if (rowBuf[x] === UNKNOWN) unknown++;
+      }
+      if (unknown === 0) return 'unchanged';
+      if (++work > budget) return 'stuck';
+      if (!solveLine(rowBuf, puzzle.rows[y], rowOut)) return 'contradiction';
+      let changed = false;
+      for (let x = 0; x < W; x++) {
+        if (rowOut[x] !== rowBuf[x]) {
+          grid[y * W + x] = rowOut[x];
+          colDirty[x] = 1;
+          changed = true;
+        }
+      }
+      return changed ? 'changed' : 'unchanged';
+    }
+
+    // Solve one column; mirrors solveRow, marking touched rows dirty.
+    function solveCol(x) {
+      let unknown = 0;
+      for (let y = 0; y < H; y++) {
+        colBuf[y] = grid[y * W + x];
+        if (colBuf[y] === UNKNOWN) unknown++;
+      }
+      if (unknown === 0) return 'unchanged';
+      if (++work > budget) return 'stuck';
+      if (!solveLine(colBuf, puzzle.cols[x], colOut)) return 'contradiction';
+      let changed = false;
+      for (let y = 0; y < H; y++) {
+        if (colOut[y] !== colBuf[y]) {
+          grid[y * W + x] = colOut[y];
+          rowDirty[y] = 1;
+          changed = true;
+        }
+      }
+      return changed ? 'changed' : 'unchanged';
+    }
+
     for (let more = true; more; ) {
       more = false;
       for (let y = 0; y < H; y++) {
         if (!rowDirty[y]) continue;
         rowDirty[y] = 0;
-        let unknown = 0;
-        for (let x = 0; x < W; x++) {
-          rowBuf[x] = grid[y * W + x];
-          if (rowBuf[x] === UNKNOWN) unknown++;
-        }
-        if (unknown === 0) continue;
-        if (++work > budget) return { status: 'stuck', work };
-        if (!solveLine(rowBuf, puzzle.rows[y], rowOut)) return { status: 'contradiction', work };
-        for (let x = 0; x < W; x++) {
-          if (rowOut[x] !== rowBuf[x]) {
-            grid[y * W + x] = rowOut[x];
-            colDirty[x] = 1;
-            more = true;
-          }
-        }
+        const r = solveRow(y);
+        if (r === 'stuck') return { status: 'stuck', work };
+        if (r === 'contradiction') return { status: 'contradiction', work };
+        if (r === 'changed') more = true;
       }
       for (let x = 0; x < W; x++) {
         if (!colDirty[x]) continue;
         colDirty[x] = 0;
-        let unknown = 0;
-        for (let y = 0; y < H; y++) {
-          colBuf[y] = grid[y * W + x];
-          if (colBuf[y] === UNKNOWN) unknown++;
-        }
-        if (unknown === 0) continue;
-        if (++work > budget) return { status: 'stuck', work };
-        if (!solveLine(colBuf, puzzle.cols[x], colOut)) return { status: 'contradiction', work };
-        for (let y = 0; y < H; y++) {
-          if (colOut[y] !== colBuf[y]) {
-            grid[y * W + x] = colOut[y];
-            rowDirty[y] = 1;
-            more = true;
-          }
-        }
+        const r = solveCol(x);
+        if (r === 'stuck') return { status: 'stuck', work };
+        if (r === 'contradiction') return { status: 'contradiction', work };
+        if (r === 'changed') more = true;
       }
     }
     for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return { status: 'stuck', work };
     return { status: verify(puzzle, grid) ? 'solved' : 'contradiction', work };
   };
 }
+
+// ---------------------------------------------------------------------------
+// 3. Grid helpers: clue extraction, full verification, unknown counting.
+// ---------------------------------------------------------------------------
 
 function lineClue(cells) {
   const out = [];
@@ -251,46 +298,56 @@ function countUnknown(grid) {
 }
 
 // ---------------------------------------------------------------------------
-// Depth-first search: line solving + branch on the first unknown cell of the
-// shortest line, FILLED first. Returns the solved grid, or null when the tree
-// is exhausted or the node budget runs out. Nodes are counted, never timed.
-function makeDfs(lineSolve) {
-  function branchCell(puzzle, grid) {
-    const W = puzzle.width;
-    const H = puzzle.height;
-    let best = -1;
-    let bestCount = Infinity;
-    for (let y = 0; y < H; y++) {
-      let n = 0;
-      let first = -1;
-      for (let x = 0; x < W; x++) {
-        if (grid[y * W + x] === UNKNOWN) {
-          n++;
-          if (first < 0) first = y * W + x;
-        }
-      }
-      if (n > 0 && n < bestCount) {
-        bestCount = n;
-        best = first;
-      }
-    }
-    for (let x = 0; x < W; x++) {
-      let n = 0;
-      let first = -1;
-      for (let y = 0; y < H; y++) {
-        if (grid[y * W + x] === UNKNOWN) {
-          n++;
-          if (first < 0) first = y * W + x;
-        }
-      }
-      if (n > 0 && n < bestCount) {
-        bestCount = n;
-        best = first;
-      }
-    }
-    return best;
-  }
+// 4. Depth-first search.
+//
+// Line solving + branch on the first unknown cell of the shortest line,
+// FILLED first. Returns the solved grid, or null when the tree is exhausted
+// or the node budget runs out. Nodes are counted, never timed.
+// ---------------------------------------------------------------------------
 
+// First unknown cell of the line (row or column) with the fewest unknowns.
+// Rows are scanned before columns; ties keep the earliest line found.
+function pickBranchCell(puzzle, grid) {
+  const W = puzzle.width;
+  const H = puzzle.height;
+  let best = -1;
+  let bestCount = Infinity;
+  for (let y = 0; y < H; y++) {
+    let n = 0;
+    let first = -1;
+    for (let x = 0; x < W; x++) {
+      if (grid[y * W + x] === UNKNOWN) {
+        n++;
+        if (first < 0) first = y * W + x;
+      }
+    }
+    if (n > 0 && n < bestCount) {
+      bestCount = n;
+      best = first;
+      // One unknown is unbeatable (and ties keep the earliest line), so
+      // no later line can change the choice.
+      if (bestCount === 1) return best;
+    }
+  }
+  for (let x = 0; x < W; x++) {
+    let n = 0;
+    let first = -1;
+    for (let y = 0; y < H; y++) {
+      if (grid[y * W + x] === UNKNOWN) {
+        n++;
+        if (first < 0) first = y * W + x;
+      }
+    }
+    if (n > 0 && n < bestCount) {
+      bestCount = n;
+      best = first;
+      if (bestCount === 1) return best;
+    }
+  }
+  return best;
+}
+
+function makeDfs(lineSolve) {
   return function dfs(puzzle, startGrid, nodeBudget) {
     const W = puzzle.width;
     const H = puzzle.height;
@@ -304,7 +361,7 @@ function makeDfs(lineSolve) {
         out = true;
         return null;
       }
-      const cell = branchCell(puzzle, grid);
+      const cell = pickBranchCell(puzzle, grid);
       if (cell < 0) return verify(puzzle, grid) ? grid : null;
       for (const v of [FILLED, EMPTY]) {
         const g = grid.slice();
@@ -331,11 +388,14 @@ function makeDfs(lineSolve) {
 }
 
 // ---------------------------------------------------------------------------
-// Probing: line solving, then every unknown cell tried both ways. A value that
+// 5. Probing.
+//
+// Line solving, then every unknown cell tried both ways. A value that
 // contradicts is ruled out (the other value, with its propagation, is kept);
-// cells both trials agree on are set. Repeats until a full pass moves nothing.
-// Budgeted by line solves. Returns {status, work}. The grid is changed in place.
-// (A trial that reaches a full solution returns it at once.)
+// cells both trials agree on are set. Repeats until a full pass moves
+// nothing. Budgeted by line solves. Returns {status, work}. The grid is
+// changed in place. (A trial that reaches a full solution returns it at once.)
+// ---------------------------------------------------------------------------
 function makeProber(lineSolve) {
   return function probe(puzzle, grid, budget) {
     const W = puzzle.width;
@@ -344,7 +404,9 @@ function makeProber(lineSolve) {
     let r = lineSolve(puzzle, grid, budget);
     work += r.work;
     if (r.status !== 'stuck' || work > budget) return { status: r.status, work };
-    const trial = (cell, value) => {
+    // Try one value in one cell on a copy, propagating only the lines the
+    // new cell touches.
+    const tryCell = (cell, value) => {
       const g = grid.slice();
       g[cell] = value;
       const dr = new Uint8Array(H);
@@ -358,13 +420,13 @@ function makeProber(lineSolve) {
       moved = false;
       for (let cell = 0; cell < grid.length; cell++) {
         if (grid[cell] !== UNKNOWN) continue;
-        const a = trial(cell, FILLED);
+        const a = tryCell(cell, FILLED);
         work += a.work;
         if (a.status === 'solved') {
           grid.set(a.grid);
           return { status: 'solved', work };
         }
-        const b = trial(cell, EMPTY);
+        const b = tryCell(cell, EMPTY);
         work += b.work;
         if (work > budget) return { status: 'stuck', work };
         if (b.status === 'solved') {
@@ -382,6 +444,7 @@ function makeProber(lineSolve) {
           grid.set(a.grid);
           changed = true;
         } else {
+          // Both trials agree on some cells: keep the agreement.
           for (let i = 0; i < grid.length; i++) {
             if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
               grid[i] = a.grid[i];
@@ -402,16 +465,23 @@ function makeProber(lineSolve) {
 }
 
 // ---------------------------------------------------------------------------
-// Min-conflicts over row placements (lottery ticket for mediums probing
-// leaves unsolved). State: one valid placement per row, so every row always
-// satisfies its clue. Energy = sum over columns of the min Hamming distance
-// between the column and its clue. A move changes one row's placement
-// (a block shifted by one, or a freshly sampled placement); the change's
-// exact energy delta is computed from the columns' min-cost tables, so a
-// move costs O(changed cells x blocks), not O(columns x line length).
+// 6. Min-conflicts over row placements (lottery ticket for mediums probing
+// leaves unsolved).
+//
+// State: one valid placement per row, so every row always satisfies its
+// clue. Energy = sum over columns of the min Hamming distance between the
+// column and its clue. A move changes one row's placement (a block shifted
+// by one, or a freshly sampled placement); the change's exact energy delta
+// is computed from the columns' min-cost tables, so a move costs
+// O(changed cells x blocks), not O(columns x line length).
 // Fixed-seed PRNG, fixed step budget: fully deterministic.
+// ---------------------------------------------------------------------------
 const MC_INF = 1e9;
 
+// Min-cost tables for one column pattern `a` against `clue`:
+// F[j][i] = min cost of placing blocks 0..j-1 in [0, i),
+// B[j][i] = min cost of placing blocks j..k-1 in [i, L).
+// d = F[k][L] is the column's min Hamming distance to its clue.
 function buildColTables(a, clue) {
   const L = a.length;
   const k = clue.length;
@@ -522,6 +592,7 @@ function buildCounts(L, clue) {
   return S;
 }
 
+// Sample one valid placement uniformly, using the counts table.
 function samplePlacement(L, clue, S, rand) {
   const k = clue.length;
   const W1 = L + 1;
@@ -552,7 +623,7 @@ function placementToRow(starts, clue, L) {
   return row;
 }
 
-function solveMC(puzzle, seed, maxSteps, rw) {
+function solveMinConflicts(puzzle, seed, maxSteps, rw) {
   const W = puzzle.width;
   const H = puzzle.height;
   const rand = makeRng(seed);
@@ -580,6 +651,7 @@ function solveMC(puzzle, seed, maxSteps, rw) {
   const bestGrid = grid.slice();
   for (let step = 0; step < maxSteps; step++) {
     if (E === 0) return { solved: true, grid };
+    // Pick a random column that still has errors (fall back to the first).
     let x = -1;
     for (let t = 0; t < 30; t++) {
       const c = (rand() * W) | 0;
@@ -600,6 +672,8 @@ function solveMC(puzzle, seed, maxSteps, rw) {
     const v = (rand() * H) | 0;
     const clue = puzzle.rows[v];
     const cur = placements[v];
+    // Candidate placements: each block shifted by one cell, plus two fresh
+    // samples. The best (lowest energy delta) wins.
     const cands = [];
     for (let j = 0; j < clue.length; j++) {
       for (const d of [-1, 1]) {
@@ -631,6 +705,7 @@ function solveMC(puzzle, seed, maxSteps, rw) {
       }
     }
     if (!bestCand) continue;
+    // Greedy move, with a random-walk chance of accepting a worse one.
     if (bestDelta <= 0 || rand() < rw) {
       const newRow = placementToRow(bestCand, clue, W);
       for (let i = 0; i < W; i++) {
@@ -654,7 +729,15 @@ function solveMC(puzzle, seed, maxSteps, rw) {
 }
 
 // ---------------------------------------------------------------------------
-// Driver.
+// 7. Driver: parse, solve smallest-first, write answers.
+// ---------------------------------------------------------------------------
+
+// Work budgets (counts, never wall time).
+const PROBE_BUDGET = 100000; // line solves, mediums only
+const MC_STEPS = 100000; // local-search steps, unsolved mediums only
+const MC_RW = 0.1; // random-walk acceptance in min-conflicts
+const MC_SEED = 987654321;
+
 function parsePuzzle(text) {
   const lines = text.trim().split('\n');
   const [width, height] = lines[0].split(' ').map(Number);
@@ -676,11 +759,6 @@ function gridToText(grid, W, H) {
   }
   return rows.join('\n') + '\n';
 }
-
-// Work budgets (counts, never wall time).
-const PROBE_BUDGET = 100000; // line solves, mediums only
-const MC_STEPS = 100000; // local-search steps, unsolved mediums only
-const MC_RW = 0.1; // random-walk acceptance in min-conflicts
 
 function solveOne(puzzle, lineSolve, dfs, probe) {
   const W = puzzle.width;
@@ -704,7 +782,7 @@ function solveOne(puzzle, lineSolve, dfs, probe) {
     const budget = countUnknown(grid) <= 300 ? 20000 : 1000;
     const sol = dfs(puzzle, grid, budget);
     if (sol) return { grid: sol, solved: true };
-    const mc = solveMC(puzzle, 987654321, MC_STEPS, MC_RW);
+    const mc = solveMinConflicts(puzzle, MC_SEED, MC_STEPS, MC_RW);
     if (mc.solved && verify(puzzle, mc.grid)) return { grid: mc.grid, solved: true };
     return { grid, solved: false };
   }
@@ -715,7 +793,10 @@ function solveOne(puzzle, lineSolve, dfs, probe) {
   return { grid, solved: false };
 }
 
-function main() {
+// Read every puzzle in the input dir (unreadable instances still get an
+// empty answer below), smallest first so quick wins are banked before work
+// is spent on the big ones.
+function loadPuzzles() {
   const ids = readdirSync(INPUT_DIR).sort();
   const puzzles = [];
   for (const id of ids) {
@@ -728,12 +809,16 @@ function main() {
       puzzles.push({ id, puzzle: null });
     }
   }
-  // Smallest first: bank the quick wins before spending work on the big ones.
   puzzles.sort((a, b) => {
     const sa = a.puzzle ? a.puzzle.width * a.puzzle.height : 0;
     const sb = b.puzzle ? b.puzzle.width * b.puzzle.height : 0;
     return sa - sb;
   });
+  return puzzles;
+}
+
+function main() {
+  const puzzles = loadPuzzles();
   let maxL = 0;
   let maxK = 0;
   for (const { puzzle } of puzzles) {
